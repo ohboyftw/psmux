@@ -261,11 +261,26 @@ minutes before it tries again. The liveness probes that `psmux bus` and
 `psmux bus stop` make connect as `psmux-bus-probe`, and the psmux bus
 announces no `$mycel/clients/*` events for them.
 
+Set `MYCEL_HOST` and/or `MYCEL_PORT` to pin the bus a session publishes to
+— for example `MYCEL_PORT=14321` to publish through an SSH tunnel that
+forwards a remote mycel to the laptop, without touching the local default
+on `127.0.0.1:4321`. A pinned session connects only to
+`MYCEL_HOST:MYCEL_PORT` (`MYCEL_HOST` is an IP address defaulting to
+`127.0.0.1`, `MYCEL_PORT` defaults to `4321`): the discovery file is not
+read and no bus is started, so a tunnel that is down never has its port
+taken by a bus psmux started. A variable that is unset or does not parse
+counts as unset, so a typo cannot retarget publishing, and `PSMUX_BUS=0`
+still turns publishing off altogether. Like `PSMUX_BUS`, these are read
+once when a session server starts; they say where publishing goes, while
+`PSMUX_BUS_PORT` says where psmux hosts a bus.
+
 | Variable | Effect |
 |----------|--------|
 | `PSMUX_BUS=0` | Publishing off: never start a bus and never publish, not even to a bus that is already running. Read when a session server starts. |
 | `PSMUX_BUS_PORT` | Port to probe and to host on (default `4321`). |
 | `PSMUX_BUS_DISCOVERY` | Discovery file to read and write (default `~/.mycel/server`). |
+| `MYCEL_HOST` | IP address of a pinned bus (default `127.0.0.1`). Setting it or `MYCEL_PORT` makes publishing connect only to the pinned address. |
+| `MYCEL_PORT` | Port of a pinned bus (default `4321`). While a pin is set, the discovery file is not read and no bus is started. |
 
 The `mycel` cargo feature is on by default. Build with
 `--no-default-features` to compile the publishing out entirely.

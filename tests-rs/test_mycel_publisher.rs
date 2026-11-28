@@ -183,7 +183,13 @@ fn mycel_bus_publish_never_blocks_without_a_bus() {
 fn mycel_bus_publishes_to_a_live_bus_when_enabled() {
     let h = bus_on(0);
     let mut sub = subscriber(&h);
-    let bus = MycelBus::with_env("psmux@TEST", None, location(h.local_addr().port()), None);
+    let bus = MycelBus::with_env(
+        "psmux@TEST",
+        None,
+        location(h.local_addr().port()),
+        None,
+        None,
+    );
     bus.publish(topics::PANE_CREATED, &serde_json::json!({}));
     assert_eq!(sub.next_event().unwrap().topic, topics::PANE_CREATED);
     h.stop();
@@ -201,6 +207,7 @@ fn mycel_bus_never_publishes_when_psmux_bus_is_zero() {
         Some(" 0 "),
         location(h.local_addr().port()),
         None,
+        None,
     );
     bus.publish(topics::PANE_CREATED, &serde_json::json!({}));
     assert!(
@@ -210,4 +217,163 @@ fn mycel_bus_never_publishes_when_psmux_bus_is_zero() {
     assert_eq!(bus.client_id(), "psmux@TEST");
     h.stop();
     h.join();
+}
+
+// MYCEL_HOST / MYCEL_PORT pinning
+
+#[test]
+fn pinned_addr_pins_host_and_port() {
+    assert_eq!(
+        pinned_addr(Some("10.1.2.3"), Some("14321")),
+        Some("10.1.2.3:14321".parse().unwrap())
+    );
+    assert_eq!(
+        pinned_addr(Some("::1"), Some("14321")),
+        Some("[::1]:14321".parse().unwrap())
+    );
+}
+
+#[test]
+fn pinned_addr_defaults_the_host_to_loopback() {
+    // MYCEL_PORT alone is the tunnel case: 127.0.0.1 at a custom port.
+    assert_eq!(
+        pinned_addr(None, Some("14321")),
+        Some("127.0.0.1:14321".parse().unwrap())
+    );
+}
+
+#[test]
+fn pinned_addr_defaults_the_port_to_the_mycel_default() {
+    assert_eq!(
+        pinned_addr(Some("10.1.2.3"), None),
+        Some("10.1.2.3:4321".parse().unwrap())
+    );
+}
+
+#[test]
+fn pinned_addr_is_none_when_nothing_parses() {
+    assert_eq!(pinned_addr(None, None), None);
+    assert_eq!(pinned_addr(Some(""), Some("")), None);
+    assert_eq!(pinned_addr(Some("not-an-ip"), Some("not-a-port")), None);
+}
+
+#[test]
+fn pinned_addr_treats_an_unparseable_value_as_unset() {
+    assert_eq!(
+        pinned_addr(Some("not-an-ip"), Some("14321")),
+        Some("127.0.0.1:14321".parse().unwrap())
+    );
+    assert_eq!(
+        pinned_addr(Some("10.1.2.3"), Some("not-a-port")),
+        Some("10.1.2.3:4321".parse().unwrap())
+    );
+}
+
+#[test]
+fn pinned_addr_trims_whitespace() {
+    assert_eq!(
+        pinned_addr(Some(" 10.1.2.3 "), Some("\t14321\n")),
+        Some("10.1.2.3:14321".parse().unwrap())
+    );
+}
+
+#[test]
+fn mycel_bus_publishes_to_a_pinned_bus() {
+    let h = bus_on(0);
+    let mut sub = subscriber(&h);
+    // The location points where nothing listens; only the pin does.
+    let bus = MycelBus::with_env(
+        "psmux@TEST",
+        None,
+        location(NO_PORT),
+        None,
+        Some(h.local_addr()),
+    );
+    bus.publish(topics::PANE_CREATED, &serde_json::json!({}));
+    assert_eq!(sub.next_event().unwrap().topic, topics::PANE_CREATED);
+    h.stop();
+    h.join();
+}
+
+#[test]
+fn psmux_bus_zero_wins_over_a_pinned_bus() {
+    let h = bus_on(0);
+    let mut sub = subscriber(&h);
+    sub.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let bus = MycelBus::with_env(
+        "psmux@TEST",
+        Some("0"),
+        location(NO_PORT),
+        None,
+        Some(h.local_addr()),
+    );
+    bus.publish(topics::PANE_CREATED, &serde_json::json!({}));
+    assert!(
+        sub.next_event().is_err(),
+        "PSMUX_BUS=0 must not reach a pinned bus"
+    );
+    h.stop();
+    h.join();
+}
+
+#[test]
+fn a_pinned_link_ignores_a_live_discovery_file_bus() {
+    use crate::bus::discovery::{self, DiscoveryInfo};
+
+    // The laptop-local setup: a bus the discovery file names, and a
+    // pinned address (an SSH tunnel, say) with its own live bus.
+    let local = bus_on(0);
+    let tunnel = bus_on(0);
+    let path = temp_discovery("pinned-discovery");
+    discovery::write(
+        &path,
+        &DiscoveryInfo::for_local_bus(local.local_addr().port()),
+    )
+    .unwrap();
+    let mut local_sub = subscriber(&local);
+    local_sub
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut tunnel_sub = subscriber(&tunnel);
+    let bus = MycelBus::with_env(
+        "psmux@TEST",
+        None,
+        BusLocation {
+            port: local.local_addr().port(),
+            discovery_path: Some(path.clone()),
+        },
+        None,
+        Some(tunnel.local_addr()),
+    );
+    bus.publish(topics::PANE_CREATED, &serde_json::json!({}));
+    assert_eq!(tunnel_sub.next_event().unwrap().topic, topics::PANE_CREATED);
+    assert!(
+        local_sub.next_event().is_err(),
+        "a pinned link must not reach the bus the discovery file names"
+    );
+    let _ = std::fs::remove_file(&path);
+    local.stop();
+    local.join();
+    tunnel.stop();
+    tunnel.join();
+}
+
+#[test]
+fn a_pinned_link_never_starts_a_bus() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let counter = calls.clone();
+    let spawn: Spawner = Box::new(move |_: &BusLocation| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    let mut link = Link::pinned_to("psmux@TEST", SocketAddr::from(([127, 0, 0, 1], NO_PORT)));
+    // Even with a spawner available, a pinned link must not start a bus.
+    link.autostart = Some(spawn);
+    for _ in 0..3 {
+        link.retry_at = None;
+        link.publish(&msg("psmux/lost"));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(link.client.is_none());
 }
