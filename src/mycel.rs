@@ -9,19 +9,29 @@
 //! when the session server starts: servers already running (warm-pool
 //! servers included) keep the value they started with.
 //!
+//! Set `MYCEL_HOST` and/or `MYCEL_PORT` to pin the bus to one address
+//! (`host:port`; host defaults to `127.0.0.1`, port to `4321`). A pinned
+//! link connects only to that address: it never reads the discovery
+//! file and never starts a bus, so a session can publish to a bus psmux
+//! does not host — an SSH tunnel to a remote mycel, say — without
+//! touching the local default on `127.0.0.1:4321`. A variable that is
+//! unset or does not parse counts as absent; `PSMUX_BUS=0` still wins.
+//! Like `PSMUX_BUS`, they are read once, when the session server starts.
+//!
 //! The bus is an optional observability channel: when it cannot be
 //! reached, events are dropped and the next attempt waits out a backoff,
 //! so a missing bus never costs more than one connect timeout per backoff.
 
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::bus::client::Client;
+use crate::bus::discovery::DEFAULT_PORT;
 use crate::bus::host::{spawn_bus_process, BusLocation};
 
 /// Events waiting for the publisher thread; more are dropped.
@@ -44,6 +54,40 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// First and largest wait after a failed connect.
 const BACKOFF_MIN: Duration = Duration::from_secs(2);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+/// Env var pinning the mycel bus host: an IP address (default
+/// `127.0.0.1`). Setting it or [`PORT_ENV`] points publishing at one
+/// address instead of the discovery file.
+pub const HOST_ENV: &str = "MYCEL_HOST";
+/// Env var pinning the mycel bus port (default `4321`).
+pub const PORT_ENV: &str = "MYCEL_PORT";
+
+/// The bus address pinned by `MYCEL_HOST` and `MYCEL_PORT`:
+/// `host:port`, with the host defaulting to loopback and the port to
+/// [`DEFAULT_PORT`]. `None` when neither variable holds a value that
+/// parses, so an absent or garbled override leaves the default
+/// discovery behaviour alone. A variable that is set but does not
+/// parse counts as unset.
+fn pinned_addr(host: Option<&str>, port: Option<&str>) -> Option<SocketAddr> {
+    let host = host.and_then(|h| h.trim().parse::<IpAddr>().ok());
+    let port = port.and_then(|p| p.trim().parse::<u16>().ok());
+    if host.is_none() && port.is_none() {
+        return None;
+    }
+    Some(SocketAddr::from((
+        host.unwrap_or(IpAddr::from(Ipv4Addr::LOCALHOST)),
+        port.unwrap_or(DEFAULT_PORT),
+    )))
+}
+
+/// The address pinned by `MYCEL_HOST`/`MYCEL_PORT` in the current
+/// environment, if any.
+fn pinned_addr_from_env() -> Option<SocketAddr> {
+    pinned_addr(
+        std::env::var(HOST_ENV).ok().as_deref(),
+        std::env::var(PORT_ENV).ok().as_deref(),
+    )
+}
 
 /// A message to publish on the mycel bus.
 struct PublishMsg {
@@ -80,16 +124,23 @@ impl MycelBus {
     /// (e.g. `"psmux@hostname"`).
     pub fn new(client_id: &str) -> Self {
         let bus_env = std::env::var("PSMUX_BUS").ok();
-        let exe = std::env::current_exe().ok();
-        Self::with_env(client_id, bus_env.as_deref(), BusLocation::from_env(), exe)
+        Self::with_env(
+            client_id,
+            bus_env.as_deref(),
+            BusLocation::from_env(),
+            std::env::current_exe().ok(),
+            pinned_addr_from_env(),
+        )
     }
 
-    /// The bus for a `PSMUX_BUS` value, a location and this process's image.
+    /// The bus for a `PSMUX_BUS` value, a location, this process's image
+    /// and the address pinned by `MYCEL_HOST`/`MYCEL_PORT`, if any.
     fn with_env(
         client_id: &str,
         bus_env: Option<&str>,
         loc: BusLocation,
         exe: Option<PathBuf>,
+        pinned: Option<SocketAddr>,
     ) -> Self {
         if bus_env.is_some_and(|v| v.trim() == "0") {
             return Self {
@@ -97,8 +148,13 @@ impl MycelBus {
                 client_id: client_id.into(),
             };
         }
-        let autostart = autostart_exe(exe).map(spawner);
-        Self::with_link(Link::new(client_id, loc, autostart))
+        let link = match pinned {
+            // A pinned bus is only ever connected to: never through the
+            // discovery file, never one started here.
+            Some(addr) => Link::pinned_to(client_id, addr),
+            None => Link::new(client_id, loc, autostart_exe(exe).map(spawner)),
+        };
+        Self::with_link(link)
     }
 
     fn with_link(mut link: Link) -> Self {
@@ -152,6 +208,9 @@ fn spawner(exe: PathBuf) -> Spawner {
 struct Link {
     client_id: String,
     loc: BusLocation,
+    /// The one address pinned by `MYCEL_HOST`/`MYCEL_PORT`, if any:
+    /// connect only here, read no discovery file, start no bus.
+    pinned: Option<SocketAddr>,
     /// Starts a bus; `None` never starts one.
     autostart: Option<Spawner>,
     client: Option<Client>,
@@ -167,6 +226,7 @@ impl Link {
         Link {
             client_id: client_id.into(),
             loc,
+            pinned: None,
             autostart,
             client: None,
             retry_at: None,
@@ -174,6 +234,22 @@ impl Link {
             last_spawn: None,
             failed_starts: 0,
         }
+    }
+
+    /// A link pinned to one address (`MYCEL_HOST`/`MYCEL_PORT`): it
+    /// connects only to `addr`, never reads a discovery file and never
+    /// starts a bus, so publishing can target a bus psmux does not host.
+    fn pinned_to(client_id: &str, addr: SocketAddr) -> Self {
+        let mut link = Link::new(
+            client_id,
+            BusLocation {
+                port: addr.port(),
+                discovery_path: None,
+            },
+            None,
+        );
+        link.pinned = Some(addr);
+        link
     }
 
     fn publish(&mut self, msg: &PublishMsg) {
@@ -215,11 +291,16 @@ impl Link {
 
     /// Connect to the first candidate address that answers Hello. The
     /// discovery file is re-read every time, so a bus that moved is found.
+    /// A pinned link connects only to its pinned address.
     fn connect_existing(&self) -> Option<Client> {
-        self.loc
-            .candidates()
-            .into_iter()
-            .find_map(|a| self.try_connect(a, CONNECT_TIMEOUT))
+        match self.pinned {
+            Some(addr) => self.try_connect(addr, CONNECT_TIMEOUT),
+            None => self
+                .loc
+                .candidates()
+                .into_iter()
+                .find_map(|a| self.try_connect(a, CONNECT_TIMEOUT)),
+        }
     }
 
     /// Connect with a write timeout, so a bus that stops reading costs a
@@ -233,9 +314,11 @@ impl Link {
     /// Start a bus (at most once per [`RESPAWN_INTERVAL`], or per
     /// [`FAILED_START_COOLDOWN`] after [`MAX_FAILED_STARTS`] starts in a row
     /// that never answered) and wait for it, or for whichever bus won a
-    /// start race, to answer.
+    /// start race, to answer. A pinned link never starts one: the pin
+    /// says the bus lives elsewhere, and a bus started here could bind
+    /// that very port (an SSH tunnel's, say).
     fn start_and_connect(&mut self) -> Option<Client> {
-        if self.autostart.is_none() || !self.may_start() {
+        if self.pinned.is_some() || self.autostart.is_none() || !self.may_start() {
             return None;
         }
         self.last_spawn = Some(Instant::now());
